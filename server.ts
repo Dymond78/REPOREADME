@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
+import helmet from 'helmet';
 import { GoogleGenAI } from '@google/genai';
 import Stripe from 'stripe';
 import { PlanTier, PlanTierId, UserSubscription, RepoAnalysis, ReadmeGenerationResult } from './src/types';
@@ -11,6 +12,7 @@ const app = express();
 const PORT = 3000;
 
 // Middleware
+app.use(helmet());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(process.cwd(), 'public')));
