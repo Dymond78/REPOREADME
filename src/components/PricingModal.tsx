@@ -15,7 +15,6 @@ import {
   QrCode,
   Copy,
   Calendar,
-  RefreshCw,
 } from 'lucide-react';
 import { PlanTier, PlanTierId, UserSubscription } from '../types';
 
@@ -40,13 +39,10 @@ export const PricingModal: React.FC<PricingModalProps> = ({
 }) => {
   const [paymentMethod, setPaymentMethod] = useState<'paypal_qr' | 'paypal'>('paypal_qr');
   const [loadingTier, setLoadingTier] = useState<PlanTierId | null>(null);
-  const [userEmail, setUserEmail] = useState<string>('mattdymond78@gmail.com');
+  const [userEmail, setUserEmail] = useState<string>('');
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [selectedQrTier, setSelectedQrTier] = useState<PlanTier | null>(null);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
-  const [isSimulatingCycle, setIsSimulatingCycle] = useState<boolean>(false);
-  const [cycleNotice, setCycleNotice] = useState<string | null>(null);
-
   // PayPal active order state
   const [activePayPalOrder, setActivePayPalOrder] = useState<{
     tier: PlanTier;
@@ -128,56 +124,28 @@ export const PricingModal: React.FC<PricingModalProps> = ({
     }
   };
 
-  // Immediate QR Payment Activation
-  const handleActivateFromQr = async (tier: PlanTier) => {
-    setLoadingTier(tier.id);
+  // Refresh plan status from the server (safe read-only check).
+  // QR payments activate automatically once PayPal confirms them — this
+  // just re-reads the current subscription so the buyer sees it without
+  // reloading the page. It never grants a tier on its own.
+  const [isCheckingPlan, setIsCheckingPlan] = useState<boolean>(false);
+  const handleCheckPlanStatus = async () => {
+    setIsCheckingPlan(true);
     setCheckoutError(null);
-
     try {
-      const res = await fetch('/api/user/subscription/update', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId: 'default-user',
-          planId: tier.id,
-        }),
-      });
-
+      const res = await fetch('/api/user/subscription?userId=default-user');
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to activate plan');
+        throw new Error(data.error || 'Failed to check plan status');
       }
-
       onSubscriptionUpdated(data.subscription, data.tier);
       setSelectedQrTier(null);
       onClose();
     } catch (err: any) {
-      console.error('Activation error:', err);
-      setCheckoutError(err.message || 'Failed to activate plan');
+      console.error('Plan status check error:', err);
+      setCheckoutError(err.message || 'Failed to check plan status');
     } finally {
-      setLoadingTier(null);
-    }
-  };
-
-  // Simulate 30-day Quota Cycle Turnover
-  const handleSimulateRollover = async () => {
-    setIsSimulatingCycle(true);
-    setCycleNotice(null);
-    try {
-      const res = await fetch('/api/user/subscription/simulate-month-rollover', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: 'default-user' }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        onSubscriptionUpdated(data.subscription, data.tier);
-        setCycleNotice('Cycle reset applied! Builds and rewrites reset to fresh monthly allowance with zero rollover.');
-      }
-    } catch (err: any) {
-      console.error('Cycle simulation error:', err);
-    } finally {
-      setIsSimulatingCycle(false);
+      setIsCheckingPlan(false);
     }
   };
 
@@ -288,12 +256,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
             </div>
           )}
 
-          {cycleNotice && (
-            <div className="mt-4 p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center space-x-2">
-              <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
-              <span>{cycleNotice}</span>
-            </div>
-          )}
         </div>
 
         {/* Current Subscription & Rollover Policy Status Banner */}
@@ -318,15 +280,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                 </div>
               )}
 
-              <button
-                onClick={handleSimulateRollover}
-                disabled={isSimulatingCycle}
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer border border-slate-700"
-                title="Test and verify that unused writes do not carry over to the new monthly cycle"
-              >
-                <RefreshCw className={`w-3 h-3 ${isSimulatingCycle ? 'animate-spin' : ''}`} />
-                <span>Simulate Monthly Reset</span>
-              </button>
             </div>
           </div>
         )}
@@ -806,17 +759,21 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
 
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  After you pay, your plan activates automatically once PayPal confirms the payment — usually within a minute. Use the button below to check whether it has landed.
+                </p>
+
                 <button
-                  onClick={() => handleActivateFromQr(selectedQrTier)}
-                  disabled={loadingTier === selectedQrTier.id}
+                  onClick={handleCheckPlanStatus}
+                  disabled={isCheckingPlan}
                   className="w-full py-2.5 px-4 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow flex items-center justify-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50"
                 >
-                  {loadingTier === selectedQrTier.id ? (
+                  {isCheckingPlan ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <>
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>I Have Completed Payment / Activate Now</span>
+                      <span>I Have Paid — Check My Plan</span>
                     </>
                   )}
                 </button>
