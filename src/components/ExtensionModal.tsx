@@ -15,7 +15,7 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose,
 
   const manifestCode = `{
   "manifest_version": 3,
-  "name": "RepoReadme — GitHub 1-Click AI README",
+  "name": "Readme App — GitHub 1-Click AI README",
   "version": "1.0.0",
   "description": "Generate Shields.io badges, installation, and API docs with 1 click on any GitHub repo.",
   "permissions": ["activeTab", "scripting"],
@@ -32,7 +32,7 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose,
   ]
 }`;
 
-  const contentJsCode = `// RepoReadme Content Script: Injects a 1-click "Generate README" button directly on GitHub
+  const contentJsCode = `// Readme App Content Script: Injects a 1-click "Generate README" button directly on GitHub
 (function() {
   function injectButton() {
     if (document.getElementById('repo-readme-injected-btn')) return;
@@ -64,9 +64,9 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose,
   </style>
 </head>
 <body>
-  <h3>RepoReadme</h3>
+  <h3>Readme App</h3>
   <p>Generate production-grade READMEs & API docs for the active GitHub repository in seconds.</p>
-  <a class="btn" href="${appUrl}" target="_blank">Open RepoReadme Studio</a>
+  <a class="btn" href="${appUrl}" target="_blank">Open Readme App Studio</a>
 </body>
 </html>`;
 
@@ -121,7 +121,7 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose,
               <span>How to test the extension in Chrome:</span>
             </h4>
             <ol className="list-decimal pl-5 space-y-1 text-slate-400">
-              <li>Create a local directory named <code className="text-indigo-300">reporeadme-extension</code>.</li>
+              <li>Create a local directory named <code className="text-indigo-300">readme-app-extension</code>.</li>
               <li>Save the 3 files below: <code className="text-indigo-300">manifest.json</code>, <code className="text-indigo-300">content.js</code>, and <code className="text-indigo-300">popup.html</code>.</li>
               <li>Open <code className="text-indigo-300">chrome://extensions/</code> in Chrome and enable <strong>Developer mode</strong>.</li>
               <li>Click <strong>Load unpacked</strong> and select the directory.</li>

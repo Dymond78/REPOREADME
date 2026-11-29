@@ -8,7 +8,6 @@ import {
   AlertCircle,
   ArrowRight,
   Loader2,
-  CreditCard,
   Lock,
   Wallet,
   CheckCircle2,
@@ -25,7 +24,6 @@ interface PricingModalProps {
   onClose: () => void;
   currentSubscription: UserSubscription;
   plans: Record<PlanTierId, PlanTier>;
-  isStripeConfigured: boolean;
   isPayPalConfigured?: boolean;
   paypalMode?: string;
   onSubscriptionUpdated: (sub: UserSubscription, tier: PlanTier) => void;
@@ -36,12 +34,11 @@ export const PricingModal: React.FC<PricingModalProps> = ({
   onClose,
   currentSubscription,
   plans,
-  isStripeConfigured,
   isPayPalConfigured = false,
   paypalMode = 'sandbox',
   onSubscriptionUpdated,
 }) => {
-  const [paymentMethod, setPaymentMethod] = useState<'paypal_qr' | 'paypal' | 'stripe'>('paypal_qr');
+  const [paymentMethod, setPaymentMethod] = useState<'paypal_qr' | 'paypal'>('paypal_qr');
   const [loadingTier, setLoadingTier] = useState<PlanTierId | null>(null);
   const [userEmail, setUserEmail] = useState<string>('mattdymond78@gmail.com');
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
@@ -60,54 +57,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
   const [isCapturingPayPal, setIsCapturingPayPal] = useState<boolean>(false);
 
   if (!isOpen) return null;
-
-  // Handle Stripe Checkout
-  const handleStripeCheckout = async (tierId: PlanTierId) => {
-    if (tierId === 'trial') return;
-    setLoadingTier(tierId);
-    setCheckoutError(null);
-
-    try {
-      const res = await fetch('/api/checkout/create-session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tierId,
-          userEmail,
-          userId: 'default-user',
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to initiate Stripe checkout');
-      }
-
-      if (data.checkoutUrl) {
-        if (data.checkoutUrl.startsWith('https://checkout.stripe.com')) {
-          window.location.href = data.checkoutUrl;
-          return;
-        }
-
-        // Local / simulated session
-        const verifyRes = await fetch(
-          `/api/checkout/verify-session?session_id=${data.sessionId}&plan=${tierId}&userId=default-user&simulated=true`
-        );
-        const verifyData = await verifyRes.json();
-        if (verifyData.verified) {
-          onSubscriptionUpdated(verifyData.subscription, verifyData.tier);
-          onClose();
-        } else {
-          window.location.href = data.checkoutUrl;
-        }
-      }
-    } catch (err: any) {
-      console.error('Stripe checkout error:', err);
-      setCheckoutError(err.message || 'An error occurred while creating checkout session');
-    } finally {
-      setLoadingTier(null);
-    }
-  };
 
   // Handle PayPal Order Initiation
   const handlePayPalStart = async (tier: PlanTier) => {
@@ -312,18 +261,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                 <span>PayPal Checkout</span>
               </button>
 
-              <button
-                id="select-stripe-tab"
-                onClick={() => setPaymentMethod('stripe')}
-                className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                  paymentMethod === 'stripe'
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <CreditCard className="w-3.5 h-3.5" />
-                <span>Credit / Debit Card</span>
-              </button>
             </div>
 
             {/* Live Gateway Status Badge */}
@@ -333,18 +270,11 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                   <QrCode className="w-3.5 h-3.5" />
                   <span>Official PayPal QR Codes Ready</span>
                 </div>
-              ) : paymentMethod === 'paypal' ? (
+              ) : (
                 <div className="flex items-center space-x-1.5 bg-amber-500/10 border border-amber-500/20 px-2.5 py-1 rounded-md text-amber-300">
                   <Lock className="w-3.5 h-3.5" />
                   <span>
                     PayPal Gateway: {isPayPalConfigured ? `Live (${paypalMode})` : 'Turnkey Ready (Sandbox/Test Active)'}
-                  </span>
-                </div>
-              ) : (
-                <div className="flex items-center space-x-1.5 bg-indigo-500/10 border border-indigo-500/20 px-2.5 py-1 rounded-md text-indigo-300">
-                  <CreditCard className="w-3.5 h-3.5" />
-                  <span>
-                    Stripe Gateway: {isStripeConfigured ? 'Live Checkout' : 'Turnkey Ready (Test Active)'}
                   </span>
                 </div>
               )}
@@ -535,7 +465,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </>
-              ) : paymentMethod === 'paypal' ? (
+              ) : (
                 <button
                   id="checkout-starter-paypal-btn"
                   onClick={() => handlePayPalStart(plans.starter || { id: 'starter', name: 'Starter', priceNumeric: 2.99, priceDisplay: '$2.99', interval: 'month', buildsAllowance: 5, rewritesAllowance: 3, description: '', features: [] })}
@@ -550,25 +480,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                     <>
                       <span>Pay with</span>
                       <span className="font-extrabold tracking-tight">PayPal</span>
-                      <ArrowRight className="w-3 h-3 ml-1" />
-                    </>
-                  )}
-                </button>
-              ) : (
-                <button
-                  id="checkout-starter-btn"
-                  onClick={() => handleStripeCheckout('starter')}
-                  disabled={loadingTier === 'starter' || currentSubscription.planId === 'starter'}
-                  className="w-full py-2.5 px-3 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 flex items-center justify-center space-x-1.5 transition-colors disabled:opacity-50 cursor-pointer"
-                >
-                  {loadingTier === 'starter' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : currentSubscription.planId === 'starter' ? (
-                    <span>Current Plan</span>
-                  ) : (
-                    <>
-                      <CreditCard className="w-3 h-3" />
-                      <span>Select Starter</span>
                       <ArrowRight className="w-3 h-3 ml-1" />
                     </>
                   )}
@@ -661,7 +572,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </>
-              ) : paymentMethod === 'paypal' ? (
+              ) : (
                 <button
                   id="checkout-pro-paypal-btn"
                   onClick={() => handlePayPalStart(plans.pro || { id: 'pro', name: 'Pro', priceNumeric: 9.99, priceDisplay: '$9.99', interval: 'month', buildsAllowance: 15, rewritesAllowance: 10, description: '', features: [] })}
@@ -678,24 +589,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                       <span>Upgrade with</span>
                       <span className="font-extrabold tracking-tight">PayPal</span>
                       <ArrowRight className="w-3 h-3 ml-1" />
-                    </>
-                  )}
-                </button>
-              ) : (
-                <button
-                  id="checkout-pro-btn"
-                  onClick={() => handleStripeCheckout('pro')}
-                  disabled={loadingTier === 'pro' || currentSubscription.planId === 'pro'}
-                  className="w-full py-2.5 px-3 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-600/30 flex items-center justify-center space-x-1.5 transition-all disabled:opacity-50 cursor-pointer"
-                >
-                  {loadingTier === 'pro' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : currentSubscription.planId === 'pro' ? (
-                    <span>Current Plan</span>
-                  ) : (
-                    <>
-                      <Zap className="w-3 h-3 text-amber-300" />
-                      <span>Upgrade to Pro</span>
                     </>
                   )}
                 </button>
@@ -795,7 +688,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </>
-              ) : paymentMethod === 'paypal' ? (
+              ) : (
                 <button
                   id="checkout-pro-annual-paypal-btn"
                   onClick={() => handlePayPalStart(plans.pro_annual || { id: 'pro_annual', name: 'Pro Annual', priceNumeric: 93.99, priceDisplay: '$93.99', interval: 'year', buildsAllowance: 20, rewritesAllowance: 15, description: '', features: [] })}
@@ -814,25 +707,6 @@ export const PricingModal: React.FC<PricingModalProps> = ({
                     </>
                   )}
                 </button>
-              ) : (
-                <button
-                  id="checkout-pro-annual-btn"
-                  onClick={() => handleStripeCheckout('pro_annual')}
-                  disabled={loadingTier === 'pro_annual' || currentSubscription.planId === 'pro_annual'}
-                  className="w-full py-2.5 px-3 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 flex items-center justify-center space-x-1.5 transition-colors disabled:opacity-50 cursor-pointer"
-                >
-                  {loadingTier === 'pro_annual' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : currentSubscription.planId === 'pro_annual' ? (
-                    <span>Current Plan</span>
-                  ) : (
-                    <>
-                      <CreditCard className="w-3 h-3" />
-                      <span>Select Annual</span>
-                      <ArrowRight className="w-3 h-3 ml-1" />
-                    </>
-                  )}
-                </button>
               )}
             </div>
           </div>
@@ -842,7 +716,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
         <div className="px-6 py-4 bg-slate-950/60 border-t border-slate-800 text-xs text-slate-400 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center space-x-2">
             <Shield className="w-4 h-4 text-emerald-400" />
-            <span>Secure 256-bit encrypted checkout via PayPal & Stripe. Cancel or change plans anytime.</span>
+            <span>Secure 256-bit encrypted checkout via PayPal. Cancel or change plans anytime.</span>
           </div>
           <div className="text-slate-500 text-[11px]">
             Billing Account: <span className="font-mono text-slate-300">{userEmail}</span>
@@ -876,7 +750,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
             {/* QR Content */}
             <div className="p-6 space-y-4">
               <div className="text-center">
-                <h4 className="text-base font-bold text-white">RepoReadme {selectedQrTier.name}</h4>
+                <h4 className="text-base font-bold text-white">Readme App {selectedQrTier.name}</h4>
                 <div className="text-2xl font-extrabold text-white mt-0.5">
                   {selectedQrTier.priceDisplay}
                   <span className="text-xs font-normal text-slate-400 ml-1">
@@ -986,7 +860,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
             <div className="p-6 space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                 <div>
-                  <h4 className="text-sm font-bold text-white">RepoReadme {activePayPalOrder.tier.name} Plan</h4>
+                  <h4 className="text-sm font-bold text-white">Readme App {activePayPalOrder.tier.name} Plan</h4>
                   <p className="text-xs text-slate-400">
                     {activePayPalOrder.tier.interval === 'year' ? 'Billed Annually' : 'Billed Monthly'}
                   </p>

@@ -6,7 +6,6 @@ export interface PlanTier {
   priceDisplay: string;
   priceNumeric: number;
   interval: 'one-time' | 'month' | 'year';
-  stripePriceId?: string;
   buildsAllowance: number;
   rewritesAllowance: number;
   description: string;
@@ -28,9 +27,7 @@ export interface UserSubscription {
   lastResetDate?: string;
   rolloverPolicy?: 'no_rollover';
   customerEmail?: string;
-  paymentProvider?: 'paypal' | 'stripe';
-  stripeCustomerId?: string;
-  stripeSubscriptionId?: string;
+  paymentProvider?: 'paypal';
   paypalOrderId?: string;
   paypalCaptureId?: string;
   autoRegenOnPush: boolean;

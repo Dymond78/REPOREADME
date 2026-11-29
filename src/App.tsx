@@ -42,7 +42,6 @@ export default function App() {
   const [subscription, setSubscription] = useState<UserSubscription>(DEFAULT_SUB);
   const [tier, setTier] = useState<PlanTier>(DEFAULT_TIER);
   const [plans, setPlans] = useState<Record<PlanTierId, PlanTier>>({ trial: DEFAULT_TIER } as any);
-  const [isStripeConfigured, setIsStripeConfigured] = useState<boolean>(false);
   const [isPayPalConfigured, setIsPayPalConfigured] = useState<boolean>(false);
   const [paypalMode, setPaypalMode] = useState<string>('sandbox');
   const [appUrl, setAppUrl] = useState<string>('');
@@ -66,7 +65,6 @@ export default function App() {
         const configRes = await fetch('/api/config');
         if (configRes.ok) {
           const configData = await configRes.json();
-          setIsStripeConfigured(configData.stripeConfigured);
           setIsPayPalConfigured(Boolean(configData.paypalConfigured));
           setPaypalMode(configData.paypalMode || 'sandbox');
           setPlans(configData.plans);
@@ -96,7 +94,7 @@ export default function App() {
     const providerParam = params.get('provider') || (checkoutStatus === 'paypal_success' ? 'paypal' : undefined);
     const repoParam = params.get('repo');
 
-    if ((checkoutStatus === 'success' || checkoutStatus === 'paypal_success') && sessionId && planParam) {
+    if (checkoutStatus === 'paypal_success' && sessionId && planParam) {
       // Verify session with server
       const verifyQuery = new URLSearchParams({
         session_id: sessionId,
@@ -199,7 +197,6 @@ export default function App() {
         tier={tier}
         onOpenPricing={() => setIsPricingOpen(true)}
         onOpenExtension={() => setIsExtensionOpen(true)}
-        isStripeConfigured={isStripeConfigured}
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
@@ -319,7 +316,7 @@ export default function App() {
       <footer className="w-full border-t border-slate-800/80 py-8 bg-slate-950 text-xs text-slate-500">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="flex items-center space-x-2">
-            <span className="font-semibold text-slate-400">RepoReadme</span>
+            <span className="font-semibold text-slate-400">Readme App</span>
             <span>•</span>
             <span>Production Turnkey Architecture</span>
           </div>
@@ -342,13 +339,12 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Pricing, PayPal & Stripe Checkout Modal */}
+      {/* Pricing & PayPal Checkout Modal */}
       <PricingModal
         isOpen={isPricingOpen}
         onClose={() => setIsPricingOpen(false)}
         currentSubscription={subscription}
         plans={plans}
-        isStripeConfigured={isStripeConfigured}
         isPayPalConfigured={isPayPalConfigured}
         paypalMode={paypalMode}
         onSubscriptionUpdated={(newSub, newTier) => {

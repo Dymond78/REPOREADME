@@ -1,6 +1,6 @@
 {
-  "name": "RepoReadme",
-  "description": "AI-generated README and API documentation tool for GitHub repositories with real PayPal and Stripe checkout and automated tier allowances.",
+  "name": "Readme App",
+  "description": "AI-generated README and API documentation tool for GitHub repositories with real PayPal checkout and automated tier allowances.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

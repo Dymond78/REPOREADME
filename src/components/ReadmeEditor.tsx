@@ -340,7 +340,7 @@ export const ReadmeEditor: React.FC<ReadmeEditorProps> = ({
               </div>
 
               <p className="text-xs text-slate-300 leading-relaxed mb-4">
-                Add this workflow file to your repo at <code className="text-indigo-300">.github/workflows/repo-readme-sync.yml</code>. Whenever new features or endpoints are pushed to <code className="text-indigo-300">main</code>, RepoReadme automatically updates the README and submits a clean pull request.
+                Add this workflow file to your repo at <code className="text-indigo-300">.github/workflows/repo-readme-sync.yml</code>. Whenever new features or endpoints are pushed to <code className="text-indigo-300">main</code>, Readme App automatically updates the README and submits a clean pull request.
               </p>
 
               <div className="relative">
@@ -370,7 +370,7 @@ jobs:
       - name: Create Documentation Pull Request
         uses: peter-evans/create-pull-request@v5
         with:
-          commit-message: "docs(readme): automated update from RepoReadme"
+          commit-message: "docs(readme): automated update from Readme App"
           title: "docs: update README & API documentation"
           branch: "docs/readme-sync"
 `}

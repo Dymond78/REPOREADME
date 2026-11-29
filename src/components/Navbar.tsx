@@ -7,7 +7,6 @@ interface NavbarProps {
   tier: PlanTier;
   onOpenPricing: () => void;
   onOpenExtension: () => void;
-  isStripeConfigured: boolean;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -15,7 +14,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   tier,
   onOpenPricing,
   onOpenExtension,
-  isStripeConfigured,
 }) => {
   const isTrial = subscription.planId === 'trial';
   const buildsRemaining = Math.max(0, subscription.buildsAllowance - subscription.buildsUsed);
@@ -32,7 +30,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
           <div>
             <div className="flex items-center space-x-2">
-              <span className="font-bold text-lg tracking-tight text-white">RepoReadme</span>
+              <span className="font-bold text-lg tracking-tight text-white">Readme App</span>
               <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
                 v2 Engine
               </span>

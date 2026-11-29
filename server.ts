@@ -2,7 +2,6 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
-import Stripe from 'stripe';
 import { PlanTier, PlanTierId, UserSubscription, RepoAnalysis, ReadmeGenerationResult } from './src/types';
 
 dotenv.config();
@@ -106,23 +105,6 @@ const PLAN_TIERS: Record<PlanTierId, PlanTier> = {
     ],
   },
 };
-
-// Lazy Stripe initialization
-let stripeClient: Stripe | null = null;
-function getStripe(): Stripe | null {
-  const stripeKey = process.env.STRIPE_SECRET_KEY;
-  if (!stripeClient && stripeKey && stripeKey.trim() !== '') {
-    try {
-      stripeClient = new Stripe(stripeKey, {
-        apiVersion: '2024-12-18.acacia' as any,
-      });
-    } catch (err) {
-      console.error('Failed to initialize Stripe client:', err);
-      return null;
-    }
-  }
-  return stripeClient;
-}
 
 // PayPal helpers
 function getPayPalConfig() {
@@ -235,13 +217,9 @@ app.get('/api/health', (req: Request, res: Response) => {
 });
 
 app.get('/api/config', (req: Request, res: Response) => {
-  const stripeKey = process.env.STRIPE_SECRET_KEY;
-  const isStripeConfigured = Boolean(stripeKey && stripeKey.trim().length > 5);
   const payPal = getPayPalConfig();
 
   res.json({
-    stripeConfigured: isStripeConfigured,
-    stripePublishableKeyNotice: isStripeConfigured ? 'Stripe live/test key configured' : 'Stripe test mode simulator active (enter STRIPE_SECRET_KEY for direct Stripe Checkout)',
     paypalConfigured: payPal.configured,
     paypalClientId: payPal.clientId || undefined,
     paypalMode: payPal.mode,
@@ -324,7 +302,7 @@ app.post('/api/github/analyze', async (req: Request, res: Response) => {
 
     const headers: Record<string, string> = {
       'Accept': 'application/vnd.github.v3+json',
-      'User-Agent': 'RepoReadme-AI-Service',
+      'User-Agent': 'Readme-App-AI-Service',
     };
     if (githubToken && githubToken.trim() !== '') {
       headers['Authorization'] = `Bearer ${githubToken.trim()}`;
@@ -473,7 +451,7 @@ app.post('/api/generate/readme', async (req: Request, res: Response) => {
 
     const gemini = getGemini();
 
-    const prompt = `You are an elite developer documentation architect and technical writer for RepoReadme.
+    const prompt = `You are an elite developer documentation architect and technical writer for Readme App.
 Generate a turnkey, production-ready, beautiful README.md for the following GitHub repository:
 
 REPOSITORY METRICS & CONTEXT:
@@ -604,7 +582,7 @@ app.post('/api/generate/rewrite-section', async (req: Request, res: Response) =>
     }
 
     const gemini = getGemini();
-    const prompt = `You are an expert technical documentation editor for RepoReadme.
+    const prompt = `You are an expert technical documentation editor for Readme App.
 Rewrite and optimize the following section of a GitHub README:
 
 SECTION TO REWRITE:
@@ -643,82 +621,10 @@ Return ONLY the revised Markdown for this section, starting with "## ${sectionTi
   }
 });
 
-// 6. Stripe Checkout Session Creation
-app.post('/api/checkout/create-session', async (req: Request, res: Response) => {
-  try {
-    const { tierId, userEmail = 'mattdymond78@gmail.com', userId = 'default-user' } = req.body;
-    const tier = PLAN_TIERS[tierId as PlanTierId];
-
-    if (!tier || tier.id === 'trial') {
-      res.status(400).json({ error: 'Invalid subscription tier selected for checkout' });
-      return;
-    }
-
-    const stripe = getStripe();
-    const host = req.get('host');
-    const protocol = req.protocol;
-    const appUrl = process.env.APP_URL || `${protocol}://${host}`;
-
-    if (stripe) {
-      // Real Stripe Checkout Session
-      console.log(`Creating real Stripe checkout session for ${tier.name} ($${tier.priceNumeric})`);
-      const session = await stripe.checkout.sessions.create({
-        payment_method_types: ['card'],
-        mode: 'subscription',
-        customer_email: userEmail,
-        line_items: [
-          {
-            price_data: {
-              currency: 'usd',
-              product_data: {
-                name: `RepoReadme ${tier.name} Subscription`,
-                description: `${tier.buildsAllowance} full builds + ${tier.rewritesAllowance} section rewrites/mo (${tier.interval === 'year' ? 'billed annually' : 'billed monthly'})`,
-              },
-              unit_amount: Math.round(tier.priceNumeric * 100),
-              recurring: {
-                interval: tier.interval === 'year' ? 'year' : 'month',
-              },
-            },
-            quantity: 1,
-          },
-        ],
-        success_url: `${appUrl}/?checkout=success&session_id={CHECKOUT_SESSION_ID}&plan=${tier.id}&userId=${encodeURIComponent(userId)}`,
-        cancel_url: `${appUrl}/?checkout=cancelled`,
-        metadata: {
-          planId: tier.id,
-          userId,
-          userEmail,
-        },
-      });
-
-      res.json({
-        mode: 'stripe_live',
-        checkoutUrl: session.url,
-        sessionId: session.id,
-      });
-      return;
-    }
-
-    // Turn-key Stripe test simulation if STRIPE_SECRET_KEY is not configured yet
-    const simulatedSessionId = `cs_test_mock_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    const redirectUrl = `${appUrl}/?checkout=success&session_id=${simulatedSessionId}&plan=${tier.id}&userId=${encodeURIComponent(userId)}&simulated=true`;
-
-    res.json({
-      mode: 'simulation_ready',
-      checkoutUrl: redirectUrl,
-      sessionId: simulatedSessionId,
-      notice: 'STRIPE_SECRET_KEY not set. Using Turn-Key Test Mode. Set STRIPE_SECRET_KEY in Settings > Secrets for direct Stripe-hosted checkout.',
-    });
-  } catch (err: any) {
-    console.error('Error creating checkout session:', err);
-    res.status(500).json({ error: err.message || 'Failed to create checkout session' });
-  }
-});
-
 // 7. Verify & Activate Checkout Session
 app.get('/api/checkout/verify-session', async (req: Request, res: Response) => {
   try {
-    const { session_id, order_id, plan, userId = 'default-user', simulated, provider } = req.query as Record<string, string>;
+    const { session_id, order_id, plan, userId = 'default-user', provider } = req.query as Record<string, string>;
     const effectiveId = session_id || order_id;
     if (!effectiveId || !plan) {
       res.status(400).json({ error: 'Missing session_id or plan parameter' });
@@ -785,50 +691,6 @@ app.get('/api/checkout/verify-session', async (req: Request, res: Response) => {
         });
         return;
       }
-    } else {
-      const stripe = getStripe();
-      if (stripe && !simulated && !effectiveId.startsWith('cs_test_mock_')) {
-        try {
-          const session = await stripe.checkout.sessions.retrieve(effectiveId);
-          if (session.payment_status === 'paid' || session.status === 'complete') {
-            verified = true;
-            customerEmail = session.customer_details?.email || customerEmail;
-          }
-        } catch (stripeErr) {
-          console.error('Failed to retrieve Stripe session:', stripeErr);
-        }
-      } else {
-        // Test/Simulated session confirmation
-        verified = true;
-      }
-
-      if (verified) {
-        // Activate subscription
-        const now = Date.now();
-        userSubscriptions[userId] = {
-          planId: tier.id,
-          status: 'active',
-          buildsUsed: 0,
-          buildsAllowance: tier.buildsAllowance,
-          rewritesUsed: 0,
-          rewritesAllowance: tier.rewritesAllowance,
-          currentPeriodEnd: new Date(now + (tier.interval === 'year' ? 365 : 30) * 24 * 60 * 60 * 1000).toISOString(),
-          monthlyResetDate: new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString(),
-          lastResetDate: new Date(now).toISOString(),
-          rolloverPolicy: 'no_rollover',
-          customerEmail,
-          paymentProvider: 'stripe',
-          stripeSubscriptionId: effectiveId,
-          autoRegenOnPush: tier.id === 'pro' || tier.id === 'pro_annual',
-        };
-
-        res.json({
-          verified: true,
-          subscription: userSubscriptions[userId],
-          tier,
-        });
-        return;
-      }
     }
 
     res.status(402).json({ error: 'Payment could not be verified' });
@@ -863,7 +725,7 @@ app.post('/api/paypal/create-order', async (req: Request, res: Response) => {
         purchase_units: [
           {
             reference_id: tier.id,
-            description: `RepoReadme ${tier.name} Subscription (${tier.interval === 'year' ? 'Billed Annually' : 'Monthly'})`,
+            description: `Readme App ${tier.name} Subscription (${tier.interval === 'year' ? 'Billed Annually' : 'Monthly'})`,
             custom_id: `${tier.id}|${userId}`,
             amount: {
               currency_code: 'USD',
@@ -872,7 +734,7 @@ app.post('/api/paypal/create-order', async (req: Request, res: Response) => {
           },
         ],
         application_context: {
-          brand_name: 'RepoReadme AI Documentation',
+          brand_name: 'Readme App AI Documentation',
           landing_page: 'NO_PREFERENCE',
           user_action: 'PAY_NOW',
           return_url: `${appUrl}/?checkout=paypal_success&plan=${tier.id}&userId=${encodeURIComponent(userId)}`,
@@ -1041,55 +903,6 @@ app.post('/api/paypal/webhook', (req: Request, res: Response) => {
   res.json({ received: true });
 });
 
-// 8. Stripe Webhook Listener
-app.post('/api/checkout/webhook', (req: Request, res: Response) => {
-  const sig = req.headers['stripe-signature'];
-  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
-
-  if (webhookSecret && sig) {
-    const stripe = getStripe();
-    if (stripe) {
-      try {
-        const event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
-        console.log(`Received Stripe event: ${event.type}`);
-        if (event.type === 'checkout.session.completed') {
-          const session = event.data.object as Stripe.Checkout.Session;
-          const planId = session.metadata?.planId as PlanTierId;
-          const userId = session.metadata?.userId || 'default-user';
-          if (planId && PLAN_TIERS[planId]) {
-            const tier = PLAN_TIERS[planId];
-            const now = Date.now();
-            userSubscriptions[userId] = {
-              planId: tier.id,
-              status: 'active',
-              buildsUsed: 0,
-              buildsAllowance: tier.buildsAllowance,
-              rewritesUsed: 0,
-              rewritesAllowance: tier.rewritesAllowance,
-              currentPeriodEnd: new Date(now + (tier.interval === 'year' ? 365 : 30) * 24 * 60 * 60 * 1000).toISOString(),
-              monthlyResetDate: new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString(),
-              lastResetDate: new Date(now).toISOString(),
-              rolloverPolicy: 'no_rollover',
-              customerEmail: session.customer_details?.email || undefined,
-              stripeCustomerId: session.customer as string,
-              stripeSubscriptionId: session.subscription as string,
-              autoRegenOnPush: tier.id === 'pro' || tier.id === 'pro_annual',
-            };
-          }
-        }
-        res.json({ received: true });
-        return;
-      } catch (err: any) {
-        console.error('Webhook signature verification failed:', err.message);
-        res.status(400).send(`Webhook Error: ${err.message}`);
-        return;
-      }
-    }
-  }
-
-  res.json({ received: true, note: 'Webhook endpoint active' });
-});
-
 // 9. Chrome Extension & GitHub App bundle payload
 app.get('/api/extension/manifest', (req: Request, res: Response) => {
   const host = req.get('host');
@@ -1099,7 +912,7 @@ app.get('/api/extension/manifest', (req: Request, res: Response) => {
   res.json({
     manifest: {
       manifest_version: 3,
-      name: 'RepoReadme — GitHub AI README Builder',
+      name: 'Readme App — GitHub AI README Builder',
       version: '1.0.0',
       description: 'One-click AI README & API doc generator for any GitHub repository.',
       permissions: ['activeTab', 'scripting', 'storage'],
@@ -1137,7 +950,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RepoReadme server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Readme App server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
