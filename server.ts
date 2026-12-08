@@ -3,6 +3,12 @@ import path from 'path';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { PlanTier, PlanTierId, UserSubscription, RepoAnalysis, ReadmeGenerationResult } from './src/types';
+import { JsonStore, type AppStore } from './server-lib/store';
+import { PgStore } from './server-lib/pg-store';
+import { createMailer, newEmailToken, hashEmailToken, mailOutbox } from './server-lib/email';
+import { hashPassword, verifyPassword, issueToken, verifyToken, newAccountId, validateCredentials, authSecretConfigured } from './server-lib/auth';
+import { verifyPaymentBinding } from './server-lib/payment';
+import { validateGenerateBody, validateRewriteBody, isValidOrderId } from './server-lib/validation';
 
 dotenv.config();
 
@@ -26,6 +32,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
   if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     // SPA assets are same-origin files; README badge images load from shields.io (https).
     res.setHeader(
       'Content-Security-Policy',
@@ -70,22 +77,29 @@ function createRateLimiter(windowMs: number, max: number, message: string) {
 const generateLimiter = createRateLimiter(10 * 60 * 1000, 15, 'Too many generation requests. Please wait a few minutes and try again.');
 const analyzeLimiter = createRateLimiter(10 * 60 * 1000, 30, 'Too many repository analyses. Please wait a few minutes and try again.');
 const paymentLimiter = createRateLimiter(10 * 60 * 1000, 10, 'Too many payment requests. Please wait a few minutes and try again.');
+const authLimiter = createRateLimiter(10 * 60 * 1000, 20, 'Too many sign-in attempts. Please wait a few minutes and try again.');
 
 // Middleware
 // Capture the raw body so the PayPal webhook signature can be verified
 // against the exact bytes PayPal sent (express.json() alone loses them).
 app.use(express.json({
-  limit: '10mb',
+  limit: '256kb', // RR-05: was 10mb; validated field caps are far smaller
   verify: (req: any, _res: Response, buf: Buffer) => {
     req.rawBody = buf.toString('utf8');
   },
 }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true, limit: '64kb' }));
 app.use(express.static(path.join(process.cwd(), 'public')));
 
-// In-memory persistent state (keyed by user/session)
-const userSubscriptions: Record<string, UserSubscription> = {};
-const savedGenerations: Record<string, ReadmeGenerationResult[]> = {};
+// Durable state (RR-03/Phase 3): PostgreSQL when DATABASE_URL is set
+// (production persistence + transactional payment idempotency). JSON file
+// store is local-dev/test only; production without DATABASE_URL is degraded
+// unless the owner explicitly sets ALLOW_JSON_STORE=true (persistent disk).
+const store: AppStore = process.env.DATABASE_URL ? new PgStore() : new JsonStore();
+const mailer = createMailer();
+function storeProductionReady(): boolean {
+  return store.kind === 'postgres' || process.env.NODE_ENV !== 'production' || process.env.ALLOW_JSON_STORE === 'true';
+}
 
 // Pricing spec definition with exact PayPal QR codes and strict allowances
 const PLAN_TIERS: Record<PlanTierId, PlanTier> = {
@@ -180,8 +194,9 @@ function getPayPalConfig() {
   const clientId = (process.env.PAYPAL_CLIENT_ID || '').trim();
   const clientSecret = (process.env.PAYPAL_CLIENT_SECRET || '').trim();
   const rawMode = (process.env.PAYPAL_MODE || '').trim().toLowerCase();
-  // Default to 'live' for production unless explicitly set to 'sandbox'
-  const mode = rawMode === 'sandbox' ? 'sandbox' : 'live';
+  // RR-08 fail-safe: default to 'sandbox' unless explicitly set to 'live'.
+  // Production MUST set PAYPAL_MODE=live explicitly (owner action on deploy).
+  const mode = rawMode === 'live' ? 'live' : 'sandbox';
   const configured = Boolean(clientId.length > 3 && clientSecret.length > 3 && !clientId.startsWith('http'));
   const baseUrl = mode === 'live' ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
   // Webhook ID from the PayPal developer dashboard (the webhook registered at
@@ -264,11 +279,14 @@ async function verifyPayPalWebhook(req: Request): Promise<boolean> {
   return data.verification_status === 'SUCCESS';
 }
 
-// Single place that grants a paid tier. Only the PayPal capture / verified
-// webhook paths may call this — never a client request on its own.
-function activateSubscription(userId: string, tier: PlanTier, opts: { customerEmail?: string; paypalOrderId?: string; paypalCaptureId?: string } = {}): UserSubscription {
+// Single place that grants a paid tier (RR-01/RR-04). Callers must already
+// have verified the payment binding (amount/currency/custom_id) via
+// verifyPaymentBinding. Idempotent: the same order/capture processed again
+// (capture + webhook, retries, replay) returns the existing subscription
+// WITHOUT resetting usage or allowance.
+function makePaidSubscription(tier: PlanTier, opts: { customerEmail?: string; paypalOrderId?: string; paypalCaptureId?: string }): UserSubscription {
   const now = Date.now();
-  const sub: UserSubscription = {
+  return {
     planId: tier.id,
     status: 'active',
     buildsUsed: 0,
@@ -285,24 +303,53 @@ function activateSubscription(userId: string, tier: PlanTier, opts: { customerEm
     paypalCaptureId: opts.paypalCaptureId,
     autoRegenOnPush: tier.id === 'pro' || tier.id === 'pro_annual',
   };
-  userSubscriptions[userId] = sub;
-  return sub;
+}
+
+async function activateOnce(
+  userId: string,
+  tier: PlanTier,
+  opts: { customerEmail?: string; paypalOrderId?: string; paypalCaptureId?: string; amount: string; currency: string },
+): Promise<{ subscription: UserSubscription; alreadyProcessed: boolean }> {
+  const keys = [
+    opts.paypalOrderId ? `order:${opts.paypalOrderId}` : null,
+    opts.paypalCaptureId ? `capture:${opts.paypalCaptureId}` : null,
+  ].filter(Boolean) as string[];
+  const sub = makePaidSubscription(tier, opts);
+  const payments = keys.map((key) => ({
+    key, userId, tierId: tier.id,
+    orderId: opts.paypalOrderId, captureId: opts.paypalCaptureId,
+    amount: opts.amount, currency: opts.currency,
+    processedAt: new Date().toISOString(),
+  }));
+  // Atomic in both stores (PG transaction + unique constraints; JSON sync).
+  const result = await store.activatePayment(userId, sub, payments);
+  if (result.alreadyProcessed) {
+    return { subscription: await getOrCreateSubscription(result.priorUserId || userId), alreadyProcessed: true };
+  }
+  return { subscription: sub, alreadyProcessed: false };
 }
 
 // QR payment links have a fixed amount per tier, so a verified webhook for a
-// QR (ncp link) payment can be matched to its tier by amount. The app is
-// single-user, so QR activations apply to the default user.
+// QR (ncp link) payment can be matched to its tier by amount. QR payments
+// carry NO account binding, so they are stored as unclaimed and only
+// activated when the authenticated account whose email matches the payer
+// claims them (POST /api/paypal/claim-qr). Never auto-activate a shared user.
 const TIER_BY_PAYPAL_AMOUNT: Record<string, PlanTierId> = {
   '2.99': 'starter',
   '9.99': 'pro',
   '93.99': 'pro_annual',
 };
 
-// Track webhook events already processed so PayPal retries can't double-apply.
-const processedWebhookResources = new Set<string>();
-
-// Gemini initialization
+// Gemini initialization (RR-06 truthful health: configured != healthy;
+// track last observed success/failure without probing on health checks,
+// which would spend the owner's quota).
 let geminiClient: GoogleGenAI | null = null;
+let lastGeminiSuccessAt: string | null = null;
+let lastGeminiErrorAt: string | null = null;
+function geminiConfigured(): boolean {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  return key.length > 10 && !key.startsWith('MY_');
+}
 function getGemini(): GoogleGenAI {
   if (!geminiClient) {
     const key = process.env.GEMINI_API_KEY;
@@ -320,6 +367,14 @@ function getGemini(): GoogleGenAI {
 
 // Helpers
 function checkAndResetMonthlyQuota(sub: UserSubscription): boolean {
+  // RR-07: trial expiry is enforced (previously ignored).
+  if (sub.status === 'trial') {
+    if (sub.currentPeriodEnd && Date.now() > new Date(sub.currentPeriodEnd).getTime()) {
+      sub.status = 'expired';
+      return true;
+    }
+    return false;
+  }
   if (sub.status !== 'active') return false;
   const now = new Date();
 
@@ -350,10 +405,11 @@ function checkAndResetMonthlyQuota(sub: UserSubscription): boolean {
   return false;
 }
 
-function getOrCreateSubscription(userId: string): UserSubscription {
-  if (!userSubscriptions[userId]) {
+async function getOrCreateSubscription(userId: string): Promise<UserSubscription> {
+  let sub = await store.getSubscription(userId);
+  if (!sub) {
     const now = Date.now();
-    userSubscriptions[userId] = {
+    sub = {
       planId: 'trial',
       status: 'trial',
       buildsUsed: 0,
@@ -366,39 +422,143 @@ function getOrCreateSubscription(userId: string): UserSubscription {
       rolloverPolicy: 'no_rollover',
       autoRegenOnPush: false,
     };
-  } else {
-    checkAndResetMonthlyQuota(userSubscriptions[userId]);
+    await store.setSubscription(userId, sub);
+  } else if (checkAndResetMonthlyQuota(sub)) {
+    await store.setSubscription(userId, sub);
   }
-  return userSubscriptions[userId];
+  return sub;
+}
+
+// ---- Authentication (RR-02): identity ONLY from a verified bearer token ----
+interface AuthedRequest extends Request { userId?: string; userEmail?: string; emailVerified?: boolean }
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.get('authorization') || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const payload = verifyToken(token);
+  const account = payload ? await store.getAccount(payload.sub).catch(() => undefined) : undefined;
+  if (!payload || !account) {
+    res.status(401).json({ error: 'Sign in required', code: 'AUTH_REQUIRED' });
+    return;
+  }
+  req.userId = payload.sub;
+  req.userEmail = account.email;
+  req.emailVerified = Boolean(account.emailVerifiedAt);
+  next();
 }
 
 // ================= API ROUTES =================
 
-// 1. Health & Config
-app.get('/api/health', (req: Request, res: Response) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+// 1. Health & Config (RR-06: truthful, no key material)
+app.get('/api/health', async (req: Request, res: Response) => {
+  const payPal = getPayPalConfig();
+  const checks = {
+    geminiConfigured: geminiConfigured(),
+    geminiLastSuccessAt: lastGeminiSuccessAt,
+    geminiLastErrorAt: lastGeminiErrorAt,
+    paypalConfigured: payPal.configured,
+    paypalMode: payPal.mode,
+    authSecretConfigured: authSecretConfigured(),
+    storeKind: store.kind,
+    storeReady: storeProductionReady() && (await store.healthCheck().catch(() => false)),
+    emailDeliveryConfigured: mailer.configured,
+  };
+  const degraded = !checks.geminiConfigured || !checks.authSecretConfigured || !checks.storeReady;
+  res.status(degraded ? 503 : 200).json({
+    status: degraded ? 'degraded' : 'ok',
+    timestamp: new Date().toISOString(),
+    checks,
+  });
 });
 
 app.get('/api/config', (req: Request, res: Response) => {
   const payPal = getPayPalConfig();
-
   // Only booleans and public config leave the server — never any key,
   // secret, or fragment of one.
   res.json({
     paypalConfigured: payPal.configured,
     paypalMode: payPal.mode,
+    geminiConfigured: geminiConfigured(),
     paypalNotice: payPal.configured
       ? `PayPal ${payPal.mode.toUpperCase()} REST API Active`
-      : 'PayPal Turnkey Test Mode active (set PAYPAL_CLIENT_ID & PAYPAL_CLIENT_SECRET for direct PayPal Checkout)',
+      : 'PayPal checkout is not configured on this server',
     plans: PLAN_TIERS,
     appUrl: process.env.APP_URL || `http://localhost:${PORT}`,
   });
 });
 
+// 1b. Auth: register / login / me
+app.post('/api/auth/register', authLimiter, async (req: Request, res: Response) => {
+  const creds = validateCredentials(req.body);
+  if ('error' in creds) { res.status(400).json({ error: creds.error }); return; }
+  if (await store.getAccountByEmail(creds.email)) {
+    res.status(409).json({ error: 'An account with this email already exists. Sign in instead.' });
+    return;
+  }
+  const account = {
+    id: newAccountId(),
+    email: creds.email,
+    passwordHash: hashPassword(creds.password),
+    createdAt: new Date().toISOString(),
+    emailVerifiedAt: null,
+  };
+  await store.createAccount(account);
+  await issueEmailVerification(account.id, account.email, req).catch((err) =>
+    console.error('[email] verification send failed:', err?.message));
+  const subscription = await getOrCreateSubscription(account.id);
+  res.status(201).json({
+    token: issueToken(account.id, account.email),
+    user: { id: account.id, email: account.email, emailVerified: Boolean(account.emailVerifiedAt) },
+    subscription, tier: PLAN_TIERS[subscription.planId],
+  });
+});
+
+app.post('/api/auth/login', authLimiter, async (req: Request, res: Response) => {
+  const creds = validateCredentials(req.body);
+  if ('error' in creds) { res.status(400).json({ error: creds.error }); return; }
+  const account = await store.getAccountByEmail(creds.email);
+  if (!account || !verifyPassword(creds.password, account.passwordHash)) {
+    res.status(401).json({ error: 'Invalid email or password' });
+    return;
+  }
+  const subscription = await getOrCreateSubscription(account.id);
+  res.json({
+    token: issueToken(account.id, account.email),
+    user: { id: account.id, email: account.email, emailVerified: Boolean(account.emailVerifiedAt) },
+    subscription, tier: PLAN_TIERS[subscription.planId],
+  });
+});
+
+app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const subscription = await getOrCreateSubscription(req.userId as string);
+  res.json({ user: { id: req.userId, email: req.userEmail, emailVerified: Boolean(req.emailVerified) }, subscription, tier: PLAN_TIERS[subscription.planId] });
+});
+
+// Verified email ownership (Phase 3): required before QR payment claims.
+async function issueEmailVerification(accountId: string, email: string, req: Request): Promise<void> {
+  const { token, tokenHash, expiresAt } = newEmailToken();
+  await store.createEmailToken({ tokenHash, accountId, expiresAt });
+  const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+  await mailer.sendVerificationEmail(email, `${appUrl}/api/auth/verify-email?token=${encodeURIComponent(token)}`);
+}
+app.post('/api/auth/resend-verification', authLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
+  if (req.emailVerified) { res.json({ verified: true }); return; }
+  try {
+    await issueEmailVerification(req.userId as string, req.userEmail as string, req);
+    res.json({ sent: true });
+  } catch {
+    res.status(503).json({ error: 'Email delivery is not configured on this server', code: 'EMAIL_NOT_CONFIGURED' });
+  }
+});
+app.get('/api/auth/verify-email', authLimiter, async (req: Request, res: Response) => {
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  const accountId = token && token.length <= 200 ? await store.consumeEmailToken(hashEmailToken(token)) : null;
+  if (!accountId) { res.status(400).json({ error: 'Verification link is invalid, expired, or already used' }); return; }
+  res.json({ verified: true });
+});
+
 // 2. User Subscription State
-app.get('/api/user/subscription', (req: Request, res: Response) => {
-  const userId = (req.query.userId as string) || 'default-user';
-  const sub = getOrCreateSubscription(userId);
+app.get('/api/user/subscription', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const sub = await getOrCreateSubscription(req.userId as string);
   res.json({ subscription: sub, tier: PLAN_TIERS[sub.planId] });
 });
 
@@ -574,15 +734,17 @@ app.post('/api/github/analyze', analyzeLimiter, async (req: Request, res: Respon
 });
 
 // 4. Generate README using Gemini API
-app.post('/api/generate/readme', generateLimiter, async (req: Request, res: Response) => {
+app.post('/api/generate/readme', generateLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const { userId = 'default-user', analysis, tone = 'modern-engineering', customInstructions = '' } = req.body;
-    if (!analysis) {
-      res.status(400).json({ error: 'Repository analysis data is required' });
+    const validationError = validateGenerateBody(req.body);
+    if (validationError) { res.status(400).json({ error: validationError }); return; }
+    const { analysis, tone = 'modern-engineering', customInstructions = '' } = req.body;
+    const userId = req.userId as string;
+    if (!geminiConfigured()) {
+      res.status(503).json({ error: 'AI generation is not configured on this server', code: 'GEMINI_NOT_CONFIGURED' });
       return;
     }
-
-    const sub = getOrCreateSubscription(userId);
+    const sub = await getOrCreateSubscription(userId);
     // Check allowance
     if (sub.buildsUsed >= sub.buildsAllowance) {
       res.status(403).json({
@@ -648,6 +810,7 @@ Return ONLY the raw, complete Markdown document ready to paste into GitHub. Do n
       model: 'gemini-3.8-flash',
       contents: prompt,
     });
+    lastGeminiSuccessAt = new Date().toISOString();
 
     let markdown = aiResponse.text || '';
     // Strip leading/trailing codeblock wrapper if Gemini wrapped the entire output
@@ -691,10 +854,9 @@ Return ONLY the raw, complete Markdown document ready to paste into GitHub. Do n
       generatedAt: new Date().toISOString(),
     };
 
-    // Increment usage
-    sub.buildsUsed += 1;
-    if (!savedGenerations[userId]) savedGenerations[userId] = [];
-    savedGenerations[userId].unshift(result);
+    // Increment usage (persisted)
+    await store.updateSubscription(userId, (x) => { x.buildsUsed += 1; });
+    await store.addGeneration(userId, result);
 
     res.json({
       result,
@@ -702,21 +864,24 @@ Return ONLY the raw, complete Markdown document ready to paste into GitHub. Do n
       tier: PLAN_TIERS[sub.planId],
     });
   } catch (err: any) {
+    lastGeminiErrorAt = new Date().toISOString();
     console.error('Error generating README:', err);
     res.status(500).json({ error: 'Failed to generate README' });
   }
 });
 
 // 5. Section Rewrite Endpoint (Spec: "Paid tiers add re-generation on push and section rewrites")
-app.post('/api/generate/rewrite-section', generateLimiter, async (req: Request, res: Response) => {
+app.post('/api/generate/rewrite-section', generateLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const { userId = 'default-user', sectionTitle, sectionContent, repoContext, instructions } = req.body;
-    if (!sectionTitle || !sectionContent) {
-      res.status(400).json({ error: 'Section title and content are required' });
+    const validationError = validateRewriteBody(req.body);
+    if (validationError) { res.status(400).json({ error: validationError }); return; }
+    const { sectionTitle, sectionContent, repoContext, instructions } = req.body;
+    const userId = req.userId as string;
+    if (!geminiConfigured()) {
+      res.status(503).json({ error: 'AI generation is not configured on this server', code: 'GEMINI_NOT_CONFIGURED' });
       return;
     }
-
-    const sub = getOrCreateSubscription(userId);
+    const sub = await getOrCreateSubscription(userId);
     if (sub.rewritesUsed >= sub.rewritesAllowance) {
       res.status(403).json({
         error: `Rewrite limit reached for ${PLAN_TIERS[sub.planId].name} tier (${sub.rewritesUsed}/${sub.rewritesAllowance})`,
@@ -750,87 +915,115 @@ Return ONLY the revised Markdown for this section, starting with "## ${sectionTi
       model: 'gemini-3.8-flash',
       contents: prompt,
     });
+    lastGeminiSuccessAt = new Date().toISOString();
 
     let newContent = aiResponse.text || sectionContent;
     if (newContent.startsWith('```markdown')) {
       newContent = newContent.replace(/^```markdown\n/, '').replace(/\n```$/, '');
     }
 
-    sub.rewritesUsed += 1;
+    await store.updateSubscription(userId, (x) => { x.rewritesUsed += 1; });
 
     res.json({
       rewrittenContent: newContent,
       subscription: sub,
     });
   } catch (err: any) {
+    lastGeminiErrorAt = new Date().toISOString();
     console.error('Error rewriting section:', err);
     res.status(500).json({ error: 'Failed to rewrite section' });
   }
 });
 
-// 7. Verify & Activate Checkout Session
-app.get('/api/checkout/verify-session', paymentLimiter, async (req: Request, res: Response) => {
+// ---- Payments (RR-01/RR-04) ----
+// Shared capture+verify+activate. The expected tier/account come from the
+// server-side pending order recorded at create-order (or, failing that, the
+// claimed tier is checked against PayPal's custom_id binding). Activation
+// requires verifyPaymentBinding to pass against PayPal's own record.
+async function captureAndActivate(
+  orderId: string,
+  claimedTierId: string | undefined,
+  userId: string,
+): Promise<{ status: number; body: any }> {
+  if (!isValidOrderId(orderId)) return { status: 400, body: { error: 'Invalid orderId' } };
+  const pending = await store.getPendingOrder(orderId);
+  if (pending && pending.userId !== userId) {
+    return { status: 403, body: { error: 'This order belongs to a different account' } };
+  }
+  const expectedTierId = pending?.tierId || claimedTierId;
+  const tier = expectedTierId ? PLAN_TIERS[expectedTierId as PlanTierId] : undefined;
+  if (!tier || tier.id === 'trial') return { status: 400, body: { error: 'Invalid subscription tier' } };
+  if (claimedTierId && claimedTierId !== tier.id) {
+    return { status: 400, body: { error: 'Claimed tier does not match this order' } };
+  }
+  // Replay of an already-processed payment: no re-capture, no usage reset.
+  const prior = await store.getProcessedPayment(`order:${orderId}`);
+  if (prior) {
+    if (prior.userId !== userId) return { status: 403, body: { error: 'This order belongs to a different account' } };
+    const subscription = await getOrCreateSubscription(userId);
+    return { status: 200, body: { verified: true, alreadyProcessed: true, subscription, tier: PLAN_TIERS[subscription.planId], captureId: prior.captureId } };
+  }
+
+  const payPal = getPayPalConfig();
+  let payload: any = null;
+
+  if (orderId.startsWith('PAYPAL_TEST_')) {
+    // Simulation: only server-issued test orders, only in explicit test mode.
+    if (!payPal.testMode || !pending?.testMode) {
+      return { status: 402, body: { error: 'Payment could not be verified' } };
+    }
+    payload = {
+      status: 'COMPLETED',
+      purchase_units: [{
+        custom_id: `${pending.tierId}|${pending.userId}`,
+        amount: { currency_code: pending.currency, value: pending.amount },
+        payments: { captures: [{ id: `TESTCAP_${orderId}`, status: 'COMPLETED', amount: { currency_code: pending.currency, value: pending.amount } }] },
+      }],
+    };
+  } else if (payPal.configured) {
+    const accessToken = await getPayPalAccessToken(payPal.clientId, payPal.clientSecret, payPal.baseUrl);
+    const captureRes = await fetch(`${payPal.baseUrl}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    });
+    if (captureRes.ok) {
+      payload = await captureRes.json();
+    } else {
+      // Already captured (e.g. webhook won the race): read the order back
+      // and verify its record instead of failing or double-activating.
+      const orderRes = await fetch(`${payPal.baseUrl}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
+        headers: { 'Authorization': `Bearer ${accessToken}` },
+      });
+      if (!orderRes.ok) return { status: 402, body: { error: 'Payment could not be verified' } };
+      payload = await orderRes.json();
+    }
+  } else {
+    return { status: 503, body: { error: 'PayPal checkout is not configured on this server.' } };
+  }
+
+  const binding = verifyPaymentBinding(payload, tier, userId);
+  if (!binding.ok) {
+    console.warn(`[PayPal] Rejected activation for order ${orderId}: ${binding.reason}`);
+    return { status: 402, body: { error: 'Payment verification failed: amount, currency or account binding does not match this tier' } };
+  }
+  const { subscription, alreadyProcessed } = await activateOnce(userId, tier, {
+    customerEmail: binding.payerEmail,
+    paypalOrderId: orderId,
+    paypalCaptureId: binding.captureId,
+    amount: binding.amount as string,
+    currency: binding.currency as string,
+  });
+  return { status: 200, body: { verified: true, alreadyProcessed, subscription, tier, captureId: binding.captureId } };
+}
+
+// 7. Verify & Activate Checkout Session (return-from-PayPal flow)
+app.get('/api/checkout/verify-session', paymentLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const { session_id, order_id, plan, userId = 'default-user', provider } = req.query as Record<string, string>;
+    const { session_id, order_id, plan } = req.query as Record<string, string>;
     const effectiveId = session_id || order_id;
-    if (!effectiveId || !plan) {
-      res.status(400).json({ error: 'Missing session_id or plan parameter' });
-      return;
-    }
-
-    const tier = PLAN_TIERS[plan as PlanTierId];
-    if (!tier) {
-      res.status(400).json({ error: 'Invalid plan' });
-      return;
-    }
-
-    let verified = false;
-    let customerEmail: string | undefined;
-    const isPayPal = provider === 'paypal' || effectiveId.startsWith('PAYPAL') || effectiveId.startsWith('PAY-');
-
-    if (isPayPal) {
-      const payPal = getPayPalConfig();
-      if (payPal.configured && !effectiveId.startsWith('PAYPAL_TEST_')) {
-        try {
-          const accessToken = await getPayPalAccessToken(payPal.clientId, payPal.clientSecret, payPal.baseUrl);
-          const captureRes = await fetch(`${payPal.baseUrl}/v2/checkout/orders/${effectiveId}/capture`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${accessToken}`,
-              'Content-Type': 'application/json',
-            },
-          });
-          const captureData = await captureRes.json() as any;
-          if (captureRes.ok && (captureData.status === 'COMPLETED' || captureData.status === 'APPROVED')) {
-            verified = true;
-            customerEmail = captureData.payer?.email_address || undefined;
-          }
-        } catch (err) {
-          console.error('PayPal direct capture error:', err);
-        }
-      } else if (payPal.testMode && effectiveId.startsWith('PAYPAL_TEST_')) {
-        // Simulation orders are only honoured when test mode is explicitly
-        // enabled (PAYPAL_TEST_MODE=true). Otherwise a self-made test ID
-        // must never unlock a paid tier.
-        verified = true;
-      }
-
-      if (verified) {
-        const subscription = activateSubscription(userId, tier, {
-          customerEmail,
-          paypalOrderId: effectiveId,
-        });
-
-        res.json({
-          verified: true,
-          subscription,
-          tier,
-        });
-        return;
-      }
-    }
-
-    res.status(402).json({ error: 'Payment could not be verified' });
+    if (!effectiveId) { res.status(400).json({ error: 'Missing session_id or order_id parameter' }); return; }
+    const result = await captureAndActivate(effectiveId, plan, req.userId as string);
+    res.status(result.status).json(result.body);
   } catch (err: any) {
     console.error('Error verifying checkout session:', err);
     res.status(500).json({ error: 'Verification failed' });
@@ -838,85 +1031,69 @@ app.get('/api/checkout/verify-session', paymentLimiter, async (req: Request, res
 });
 
 // 7b. PayPal Create Order
-app.post('/api/paypal/create-order', paymentLimiter, async (req: Request, res: Response) => {
+app.post('/api/paypal/create-order', paymentLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const { tierId, userId = 'default-user', userEmail = '' } = req.body;
+    const { tierId } = req.body || {};
+    const userId = req.userId as string;
     const tier = PLAN_TIERS[tierId as PlanTierId];
-
     if (!tier || tier.id === 'trial') {
       res.status(400).json({ error: 'Invalid subscription tier selected for PayPal checkout' });
       return;
     }
-
     const payPal = getPayPalConfig();
-    const host = req.get('host');
-    const protocol = req.protocol;
-    const appUrl = process.env.APP_URL || `${protocol}://${host}`;
+    const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
 
     if (payPal.configured) {
-      console.log(`[PayPal] Creating real ${payPal.mode} order for ${tier.name} ($${tier.priceNumeric})`);
       const accessToken = await getPayPalAccessToken(payPal.clientId, payPal.clientSecret, payPal.baseUrl);
-
       const orderPayload = {
         intent: 'CAPTURE',
-        purchase_units: [
-          {
-            reference_id: tier.id,
-            description: `Readme App ${tier.name} Subscription (${tier.interval === 'year' ? 'Billed Annually' : 'Monthly'})`,
-            custom_id: `${tier.id}|${userId}`,
-            amount: {
-              currency_code: 'USD',
-              value: tier.priceNumeric.toFixed(2),
-            },
-          },
-        ],
+        purchase_units: [{
+          reference_id: tier.id,
+          description: `Readme App ${tier.name} Subscription (${tier.interval === 'year' ? 'Billed Annually' : 'Monthly'})`,
+          custom_id: `${tier.id}|${userId}`,
+          amount: { currency_code: 'USD', value: tier.priceNumeric.toFixed(2) },
+        }],
         application_context: {
           brand_name: 'Readme App AI Documentation',
           landing_page: 'NO_PREFERENCE',
           user_action: 'PAY_NOW',
-          return_url: `${appUrl}/?checkout=paypal_success&plan=${tier.id}&userId=${encodeURIComponent(userId)}`,
+          return_url: `${appUrl}/?checkout=paypal_success&plan=${tier.id}`,
           cancel_url: `${appUrl}/?checkout=cancelled`,
         },
       };
-
       const orderRes = await fetch(`${payPal.baseUrl}/v2/checkout/orders`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(orderPayload),
       });
-
-      if (!orderRes.ok) {
-        const errorText = await orderRes.text();
-        throw new Error(`PayPal Order Creation failed (${orderRes.status}): ${errorText}`);
-      }
-
+      if (!orderRes.ok) throw new Error(`PayPal Order Creation failed (${orderRes.status})`);
       const orderData = await orderRes.json() as any;
-      const approvalUrl = orderData.links?.find((l: any) => l.rel === 'approve')?.href;
-
+      // Server-side binding: capture must match THIS tier/account/amount.
+      await store.setPendingOrder({
+        orderId: orderData.id, userId, tierId: tier.id,
+        amount: tier.priceNumeric.toFixed(2), currency: 'USD',
+        testMode: false, createdAt: new Date().toISOString(),
+      });
       res.json({
         mode: `paypal_${payPal.mode}`,
         orderId: orderData.id,
-        approvalUrl,
+        approvalUrl: orderData.links?.find((l: any) => l.rel === 'approve')?.href,
         tier,
       });
       return;
     }
 
-    // Turn-key PayPal Test / Simulation Order — ONLY when test mode is
-    // explicitly enabled (PAYPAL_TEST_MODE=true). If PayPal is not
-    // configured and test mode is off, fail loudly instead of handing out
-    // a free paid tier to anyone who asks.
     if (payPal.testMode) {
       const testOrderId = `PAYPAL_TEST_${Date.now()}_${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-      const redirectUrl = `${appUrl}/?checkout=paypal_success&order_id=${testOrderId}&plan=${tier.id}&userId=${encodeURIComponent(userId)}&simulated=true&provider=paypal`;
-
+      await store.setPendingOrder({
+        orderId: testOrderId, userId, tierId: tier.id,
+        amount: tier.priceNumeric.toFixed(2), currency: 'USD',
+        testMode: true, createdAt: new Date().toISOString(),
+      });
       res.json({
         mode: 'paypal_simulation',
         orderId: testOrderId,
-        approvalUrl: redirectUrl,
+        approvalUrl: `${appUrl}/?checkout=paypal_success&order_id=${testOrderId}&plan=${tier.id}&simulated=true&provider=paypal`,
         tier,
         notice: 'PayPal test mode is enabled (PAYPAL_TEST_MODE=true). No real payment is taken.',
       });
@@ -931,95 +1108,27 @@ app.post('/api/paypal/create-order', paymentLimiter, async (req: Request, res: R
 });
 
 // 7c. PayPal Capture Order
-app.post('/api/paypal/capture-order', paymentLimiter, async (req: Request, res: Response) => {
+app.post('/api/paypal/capture-order', paymentLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
   try {
-    const { orderId, tierId, userId = 'default-user', userEmail = '' } = req.body;
-    if (!orderId || !tierId) {
-      res.status(400).json({ error: 'orderId and tierId are required' });
-      return;
-    }
-
-    const tier = PLAN_TIERS[tierId as PlanTierId];
-    if (!tier) {
-      res.status(400).json({ error: 'Invalid tier specified' });
-      return;
-    }
-
-    const payPal = getPayPalConfig();
-    let verified = false;
-    let payerEmail: string | undefined = userEmail || undefined;
-    let captureId: string | undefined = undefined;
-
-    if (payPal.configured && !orderId.startsWith('PAYPAL_TEST_')) {
-      const accessToken = await getPayPalAccessToken(payPal.clientId, payPal.clientSecret, payPal.baseUrl);
-      const captureRes = await fetch(`${payPal.baseUrl}/v2/checkout/orders/${orderId}/capture`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-      });
-
-      const captureData = await captureRes.json() as any;
-      if (!captureRes.ok) {
-        // Log the detail server-side; the client only gets a generic error.
-        throw new Error(`PayPal capture failed (${captureRes.status})`);
-      }
-
-      if (captureData.status === 'COMPLETED' || captureData.status === 'APPROVED') {
-        verified = true;
-        payerEmail = captureData.payer?.email_address || payerEmail;
-        captureId = captureData.purchase_units?.[0]?.payments?.captures?.[0]?.id;
-      }
-    } else if (payPal.testMode && orderId.startsWith('PAYPAL_TEST_')) {
-      // Test simulator capture — only when test mode is explicitly enabled.
-      verified = true;
-      captureId = `PAYPAL_CAP_${Date.now()}`;
-    }
-
-    if (verified) {
-      const subscription = activateSubscription(userId, tier, {
-        customerEmail: payerEmail,
-        paypalOrderId: orderId,
-        paypalCaptureId: captureId,
-      });
-
-      res.json({
-        verified: true,
-        subscription,
-        tier,
-        captureId,
-      });
-      return;
-    }
-
-    res.status(402).json({ error: 'PayPal payment could not be captured or completed' });
+    const { orderId, tierId } = req.body || {};
+    if (!orderId) { res.status(400).json({ error: 'orderId is required' }); return; }
+    const result = await captureAndActivate(String(orderId), tierId ? String(tierId) : undefined, req.userId as string);
+    res.status(result.status).json(result.body);
   } catch (err: any) {
     console.error('Error capturing PayPal payment:', err);
     res.status(500).json({ error: 'Failed to capture PayPal payment' });
   }
 });
 
-// 7d. PayPal Webhook Listener
-// SECURITY: the webhook body is only trusted after PayPal's own signature
-// verification (verifyPayPalWebhook). An unverified event is rejected —
-// anyone on the internet can POST a fake "payment completed" otherwise.
-// Requires PAYPAL_WEBHOOK_ID (from the PayPal developer dashboard webhook
-// registered at this URL). Until that is set, QR-link payments will NOT
-// auto-activate; the direct checkout flow (create-order / capture-order)
-// does not use the webhook and keeps working.
+// 7d. PayPal Webhook Listener. Body trusted ONLY after PayPal signature
+// verification. Path A (custom_id) verifies amount/currency/account binding
+// and is idempotent with the capture path. Path B (QR, no binding) is stored
+// unclaimed — never auto-activated (see claim-qr).
 app.post('/api/paypal/webhook', async (req: Request, res: Response) => {
   const payPal = getPayPalConfig();
-  if (!payPal.configured) {
-    // Nothing real to activate; acknowledge so PayPal stops retrying.
-    res.json({ received: true });
-    return;
-  }
-
+  if (!payPal.configured) { res.json({ received: true }); return; }
   let verified = false;
-  try {
-    verified = await verifyPayPalWebhook(req);
-  } catch (err) {
+  try { verified = await verifyPayPalWebhook(req); } catch (err) {
     console.error('[PayPal Webhook] Verification error:', err);
   }
   if (!verified) {
@@ -1027,60 +1136,74 @@ app.post('/api/paypal/webhook', async (req: Request, res: Response) => {
     res.status(401).json({ error: 'Webhook signature verification failed' });
     return;
   }
-
   const event = req.body;
-  console.log('[PayPal Webhook] Verified event:', event?.event_type);
-
   if (event?.event_type === 'CHECKOUT.ORDER.COMPLETED' || event?.event_type === 'PAYMENT.CAPTURE.COMPLETED') {
     const resource = event.resource || {};
-    // Dedupe: PayPal retries deliveries; never apply the same payment twice.
-    const resourceId = String(resource.id || event.id || '');
-    if (resourceId && processedWebhookResources.has(resourceId)) {
-      res.json({ received: true });
-      return;
-    }
-    if (resourceId) processedWebhookResources.add(resourceId);
-
-    const status = String(resource.status || '');
-    if (status && status !== 'COMPLETED') {
-      res.json({ received: true });
-      return;
-    }
-
-    // Path A: direct checkout orders carry "tierId|userId" in custom_id.
     const customId = resource?.custom_id || resource?.purchase_units?.[0]?.custom_id;
     if (typeof customId === 'string' && customId.includes('|')) {
       const [planId, userId] = customId.split('|');
       const tier = PLAN_TIERS[planId as PlanTierId];
-      if (tier && userId) {
-        activateSubscription(userId, tier, {
-          customerEmail: resource.payer?.email_address || undefined,
-          paypalOrderId: resource.id,
-        });
-        res.json({ received: true });
-        return;
+      if (tier && userId && (await store.getAccount(userId))) {
+        const binding = verifyPaymentBinding(resource, tier, userId);
+        if (binding.ok) {
+          await activateOnce(userId, tier, {
+            customerEmail: binding.payerEmail,
+            paypalOrderId: event.event_type === 'CHECKOUT.ORDER.COMPLETED' ? resource.id : undefined,
+            paypalCaptureId: binding.captureId,
+            amount: binding.amount as string, currency: binding.currency as string,
+          });
+        } else {
+          console.warn(`[PayPal Webhook] Rejected Path A activation: ${binding.reason}`);
+        }
       }
+      res.json({ received: true });
+      return;
     }
-
-    // Path B: QR payment-link purchases carry no custom_id, but each tier
-    // has a distinct fixed amount — match the verified capture amount.
+    // Path B: QR payment-link — amount-matched, stored unclaimed.
     const amount = resource?.amount || resource?.purchase_units?.[0]?.amount;
     const value = typeof amount?.value === 'string' ? amount.value : undefined;
     const currency = typeof amount?.currency_code === 'string' ? amount.currency_code : undefined;
-    if (value && currency === 'USD') {
+    const captureId = String(resource.id || '');
+    if (value && currency === 'USD' && captureId && String(resource.status || 'COMPLETED') === 'COMPLETED') {
       const planId = TIER_BY_PAYPAL_AMOUNT[value];
-      const tier = planId ? PLAN_TIERS[planId] : undefined;
-      if (tier) {
-        activateSubscription('default-user', tier, {
-          customerEmail: resource.payer?.email_address || undefined,
-          paypalOrderId: resource.id,
-          paypalCaptureId: event?.event_type === 'PAYMENT.CAPTURE.COMPLETED' ? resource.id : undefined,
+      if (planId && !(await store.getProcessedPayment(`capture:${captureId}`)) && !(await store.getUnclaimedPayment(captureId))) {
+        await store.addUnclaimedPayment({
+          captureId, tierId: planId, amount: value, currency,
+          payerEmail: resource.payer?.email_address || undefined,
+          receivedAt: new Date().toISOString(),
         });
+        console.log('[PayPal Webhook] QR payment stored unclaimed pending payer-email claim');
       }
     }
   }
-
   res.json({ received: true });
+});
+
+// 7e. Claim a QR payment: authenticated account email must match payer email.
+app.post('/api/paypal/claim-qr', paymentLimiter, requireAuth, async (req: AuthedRequest, res: Response) => {
+  // Phase 3: proven email ownership first — matching an unverified typed
+  // email is not proof the payer and the account holder are the same person.
+  if (!req.emailVerified) {
+    res.status(403).json({ error: 'Verify your email address before claiming a QR payment', code: 'EMAIL_NOT_VERIFIED' });
+    return;
+  }
+  const captureId = typeof req.body?.captureId === 'string' ? req.body.captureId : '';
+  const unclaimed = captureId ? await store.getUnclaimedPayment(captureId) : undefined;
+  if (!unclaimed) { res.status(404).json({ error: 'No unclaimed QR payment found for that capture ID' }); return; }
+  const tier = PLAN_TIERS[unclaimed.tierId];
+  const sub = makePaidSubscription(tier, { customerEmail: unclaimed.payerEmail, paypalCaptureId: unclaimed.captureId });
+  const result = await store.claimQr(captureId, req.userId as string, req.userEmail as string, sub, {
+    key: `capture:${unclaimed.captureId}`, userId: req.userId as string, tierId: tier.id,
+    captureId: unclaimed.captureId, amount: unclaimed.amount, currency: unclaimed.currency,
+    processedAt: new Date().toISOString(),
+  });
+  if (result.status === 'not_found') { res.status(404).json({ error: 'No unclaimed QR payment found for that capture ID' }); return; }
+  if (result.status === 'email_mismatch') {
+    res.status(403).json({ error: 'Payer email does not match your verified account email; contact support to claim this payment' });
+    return;
+  }
+  const subscription = result.status === 'claimed' ? sub : await getOrCreateSubscription(req.userId as string);
+  res.json({ verified: true, alreadyProcessed: result.status === 'already_processed', subscription, tier });
 });
 
 // 9. Chrome Extension & GitHub App bundle payload
@@ -1114,6 +1237,10 @@ app.get('/api/extension/manifest', (req: Request, res: Response) => {
 
 // ================= VITE DEV / PRODUCTION INTEGRATION =================
 async function startServer() {
+  await store.init();
+  if (!storeProductionReady()) {
+    console.error('[store] Production requires DATABASE_URL (PostgreSQL) or explicit ALLOW_JSON_STORE=true on persistent disk.');
+  }
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1134,4 +1261,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (process.env.NODE_ENV !== 'test') {
+  startServer();
+}
+
+export { app, store, mailOutbox, PLAN_TIERS, getOrCreateSubscription, activateOnce };
