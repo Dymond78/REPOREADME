@@ -6,6 +6,8 @@ import { ReadmeEditor } from './components/ReadmeEditor';
 import { PricingModal } from './components/PricingModal';
 import { ExtensionModal } from './components/ExtensionModal';
 import { SuccessBanner } from './components/SuccessBanner';
+import { AuthModal } from './components/AuthModal';
+import { authFetch, getEmail, clearSession, isSignedIn } from './lib/auth';
 import {
   UserSubscription,
   PlanTier,
@@ -48,6 +50,8 @@ export default function App() {
 
   // Modals & UI States
   const [isPricingOpen, setIsPricingOpen] = useState<boolean>(false);
+  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
+  const [userEmail, setUserEmail] = useState<string | null>(getEmail());
   const [isExtensionOpen, setIsExtensionOpen] = useState<boolean>(false);
   const [showSuccessBanner, setShowSuccessBanner] = useState<boolean>(false);
   const [justUpgradedTier, setJustUpgradedTier] = useState<PlanTier | null>(null);
@@ -71,8 +75,8 @@ export default function App() {
           setAppUrl(configData.appUrl || window.location.origin);
         }
 
-        const subRes = await fetch('/api/user/subscription?userId=default-user');
-        if (subRes.ok) {
+        const subRes = isSignedIn() ? await authFetch('/api/user/subscription') : null;
+        if (subRes && subRes.ok) {
           const subData = await subRes.json();
           setSubscription(subData.subscription);
           setTier(subData.tier);
@@ -99,13 +103,12 @@ export default function App() {
       const verifyQuery = new URLSearchParams({
         session_id: sessionId,
         plan: planParam,
-        userId: 'default-user',
       });
       if (providerParam) {
         verifyQuery.set('provider', providerParam);
       }
 
-      fetch(`/api/checkout/verify-session?${verifyQuery.toString()}`)
+      authFetch(`/api/checkout/verify-session?${verifyQuery.toString()}`)
         .then((res) => res.json())
         .then((data) => {
           if (data.verified) {
@@ -133,6 +136,11 @@ export default function App() {
     tone = 'modern-engineering',
     customInstructions?: string
   ) => {
+    if (!isSignedIn()) {
+      setIsAuthOpen(true);
+      setErrorNotice('Sign in (free) so your trial build is tied to your account.');
+      return;
+    }
     setIsAnalyzing(true);
     setErrorNotice(null);
 
@@ -152,11 +160,10 @@ export default function App() {
       setAnalysis(analyzeData.analysis);
 
       // Step B: Generate README via Gemini AI
-      const genRes = await fetch('/api/generate/readme', {
+      const genRes = await authFetch('/api/generate/readme', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          userId: 'default-user',
           analysis: analyzeData.analysis,
           tone,
           customInstructions,
@@ -197,6 +204,9 @@ export default function App() {
         tier={tier}
         onOpenPricing={() => setIsPricingOpen(true)}
         onOpenExtension={() => setIsExtensionOpen(true)}
+        userEmail={userEmail}
+        onSignIn={() => setIsAuthOpen(true)}
+        onSignOut={() => { clearSession(); setUserEmail(null); setSubscription(DEFAULT_SUB); setTier(DEFAULT_TIER); }}
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
@@ -338,6 +348,12 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      <AuthModal
+        isOpen={isAuthOpen}
+        onClose={() => setIsAuthOpen(false)}
+        onSignedIn={(email, sub, t) => { setUserEmail(email); setSubscription(sub); setTier(t); }}
+      />
 
       {/* Pricing & PayPal Checkout Modal */}
       <PricingModal

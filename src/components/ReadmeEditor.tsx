@@ -1,3 +1,4 @@
+import { authFetch } from '../lib/auth';
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
@@ -78,11 +79,10 @@ export const ReadmeEditor: React.FC<ReadmeEditorProps> = ({
     setRewriteError(null);
 
     try {
-      const res = await fetch('/api/generate/rewrite-section', {
+      const res = await authFetch('/api/generate/rewrite-section', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          userId: 'default-user',
           sectionTitle: section.title,
           sectionContent: section.content,
           repoContext: {

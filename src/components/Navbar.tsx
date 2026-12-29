@@ -7,6 +7,9 @@ interface NavbarProps {
   tier: PlanTier;
   onOpenPricing: () => void;
   onOpenExtension: () => void;
+  userEmail?: string | null;
+  onSignIn?: () => void;
+  onSignOut?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -14,6 +17,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   tier,
   onOpenPricing,
   onOpenExtension,
+  userEmail,
+  onSignIn,
+  onSignOut,
 }) => {
   const isTrial = subscription.planId === 'trial';
   const buildsRemaining = Math.max(0, subscription.buildsAllowance - subscription.buildsUsed);
@@ -72,6 +78,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               </span>
             )}
           </div>
+
+          {userEmail ? (
+            <button onClick={onSignOut} title={userEmail}
+              className="text-xs font-medium text-slate-300 hover:text-white px-3 py-2 rounded-lg border border-slate-800 hover:border-slate-700 bg-slate-900/60 transition-colors">
+              Sign out
+            </button>
+          ) : (
+            <button onClick={onSignIn}
+              className="text-xs font-semibold text-white px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 transition-colors">
+              Sign in
+            </button>
+          )}
 
           {/* Chrome Extension Modal Button */}
           <button

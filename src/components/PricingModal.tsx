@@ -17,6 +17,7 @@ import {
   Calendar,
 } from 'lucide-react';
 import { PlanTier, PlanTierId, UserSubscription } from '../types';
+import { authFetch, isSignedIn } from '../lib/auth';
 
 interface PricingModalProps {
   isOpen: boolean;
@@ -61,14 +62,11 @@ export const PricingModal: React.FC<PricingModalProps> = ({
     setCheckoutError(null);
 
     try {
-      const res = await fetch('/api/paypal/create-order', {
+      if (!isSignedIn()) throw new Error('Sign in first so your plan is tied to your account.');
+      const res = await authFetch('/api/paypal/create-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tierId: tier.id,
-          userEmail,
-          userId: 'default-user',
-        }),
+        body: JSON.stringify({ tierId: tier.id }),
       });
 
       const data = await res.json();
@@ -97,14 +95,12 @@ export const PricingModal: React.FC<PricingModalProps> = ({
     setCheckoutError(null);
 
     try {
-      const res = await fetch('/api/paypal/capture-order', {
+      const res = await authFetch('/api/paypal/capture-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           orderId: activePayPalOrder.orderId,
           tierId: activePayPalOrder.tier.id,
-          userId: 'default-user',
-          userEmail,
         }),
       });
 
@@ -133,7 +129,7 @@ export const PricingModal: React.FC<PricingModalProps> = ({
     setIsCheckingPlan(true);
     setCheckoutError(null);
     try {
-      const res = await fetch('/api/user/subscription?userId=default-user');
+      const res = await authFetch('/api/user/subscription');
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Failed to check plan status');
